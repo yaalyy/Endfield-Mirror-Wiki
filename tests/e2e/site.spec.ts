@@ -1,7 +1,12 @@
 import { test, expect } from "@playwright/test";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import type { Catalog, Detail, Inline, Node } from "../../shared/types.ts";
 import { convert } from "../../scripts/content.ts";
+import {
+  balanceCoverage,
+  coverageAttachment,
+  coverageSuite,
+} from "./coverage.ts";
 function inlineFragments(inlines: Inline[]): string[] {
   return inlines.flatMap((i) =>
     i.kind === "annotation"
@@ -29,6 +34,28 @@ function fragments(nodes: Node[]): string[] {
 const catalog: Catalog = JSON.parse(
   await readFile("dist/data/catalog.json", "utf8"),
 );
+const weightedEntries = [];
+for (const entry of catalog.categories.flatMap((category) => category.items)) {
+  const detail: Detail = JSON.parse(
+    await readFile(`dist/${entry.detailPath}`, "utf8"),
+  );
+  // Account for navigation plus chapter, widget, and tab browser operations.
+  const weight =
+    8 +
+    fragments(detail.description).length +
+    detail.chapters.reduce(
+      (sum, chapter) =>
+        sum +
+        1 +
+        chapter.widgets.reduce(
+          (sum, widget) => sum + 1 + widget.tabs.length * 4,
+          0,
+        ),
+      0,
+    );
+  weightedEntries.push({ item: entry, weight });
+}
+const coverageBatches = balanceCoverage(weightedEntries);
 // Disable animated scrolling in automation so a pointer gesture stays on its target.
 test.use({ trace: "retain-on-failure", reducedMotion: "reduce" });
 test.beforeEach(async ({ page }) => {
@@ -56,95 +83,102 @@ test.afterEach(async ({ page }, info) => {
     console.log("Media failure state", state);
   }
 });
-test("全部词条、全部标签正文与基础渲染覆盖", async ({ page, browserName }) => {
-  test.setTimeout(1200000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(String(error)));
-  const missing: string[] = [];
-  page.on("response", (r) => {
-    if (r.url().startsWith("http://127.0.0.1") && r.status() >= 400)
-      missing.push(r.url());
-  });
-  let entries = 0,
-    tabs = 0,
-    textFragments = 0;
-  await page.goto("#/");
-  for (const category of catalog.categories)
-    for (const entry of category.items) {
-      const detail: Detail = JSON.parse(
-        await readFile(`dist/${entry.detailPath}`, "utf8"),
-      );
-      await page.goto(`#/${entry.category}/${entry.id}`);
-      await expect(page.locator("[data-entry-id]")).toHaveAttribute(
-        "data-entry-id",
-        entry.id,
-      );
-      await expect(page.locator("h1")).toHaveText(entry.name);
-      const brief = page.locator(".description");
-      for (const fragment of fragments(detail.description))
-        expect((await brief.innerText()).replace(/\s/g, "")).toContain(
-          fragment.replace(/\s/g, ""),
+test.describe(coverageSuite, () => {
+  test.describe.configure({ mode: "parallel" });
+  for (const [batchIndex, batch] of coverageBatches.entries())
+    test(`批次 ${batchIndex + 1}/${coverageBatches.length}（${batch.length} 个词条）`, async ({
+      page,
+      browserName,
+    }, info) => {
+      test.setTimeout(1200000);
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(String(error)));
+      const missing: string[] = [];
+      page.on("response", (r) => {
+        if (r.url().startsWith("http://127.0.0.1") && r.status() >= 400)
+          missing.push(r.url());
+      });
+      let entries = 0,
+        tabs = 0,
+        textFragments = 0;
+      await page.goto("#/");
+      for (const entry of batch) {
+        const detail: Detail = JSON.parse(
+          await readFile(`dist/${entry.detailPath}`, "utf8"),
         );
-      for (const chapter of detail.chapters) {
-        await expect(
-          page.locator(`[data-chapter-id="${chapter.id}"]`),
-        ).toBeAttached();
-        for (const widget of chapter.widgets) {
-          const el = page.locator(`[data-widget-id="${widget.id}"]`);
-          await expect(el).toBeAttached();
-          for (const tab of widget.tabs) {
-            if (widget.tabs.length > 1)
-              await el
-                .locator(`[data-tab-id="${tab.id}"]`)
-                .dispatchEvent("click");
-            const panel = el.locator(`[data-active-tab="${tab.id}"]`);
-            await expect(panel).toBeAttached();
-            const actual = (await panel.innerText()).replace(/\s/g, "");
-            const expected = [
-              tab.intro?.name,
-              tab.intro?.type,
-              ...fragments(tab.intro?.nodes || []),
-              ...fragments(tab.nodes),
-              ...tab.audio.flatMap((a) => [a.title, a.profile]),
-            ].filter(Boolean);
-            for (const fragment of expected) {
-              expect(actual, `${entry.id}/${widget.id}/${tab.id}`).toContain(
-                fragment!.replace(/\s/g, ""),
-              );
-              textFragments++;
+        await page.goto(`#/${entry.category}/${entry.id}`);
+        await expect(page.locator("[data-entry-id]")).toHaveAttribute(
+          "data-entry-id",
+          entry.id,
+        );
+        await expect(page.locator("h1")).toHaveText(entry.name);
+        const brief = page.locator(".description");
+        for (const fragment of fragments(detail.description))
+          expect((await brief.innerText()).replace(/\s/g, "")).toContain(
+            fragment.replace(/\s/g, ""),
+          );
+        for (const chapter of detail.chapters) {
+          await expect(
+            page.locator(`[data-chapter-id="${chapter.id}"]`),
+          ).toBeAttached();
+          for (const widget of chapter.widgets) {
+            const el = page.locator(`[data-widget-id="${widget.id}"]`);
+            await expect(el).toBeAttached();
+            for (const tab of widget.tabs) {
+              if (widget.tabs.length > 1)
+                await el
+                  .locator(`[data-tab-id="${tab.id}"]`)
+                  .dispatchEvent("click");
+              const panel = el.locator(`[data-active-tab="${tab.id}"]`);
+              await expect(panel).toBeAttached();
+              const actual = (await panel.innerText()).replace(/\s/g, "");
+              const expected = [
+                tab.intro?.name,
+                tab.intro?.type,
+                ...fragments(tab.intro?.nodes || []),
+                ...fragments(tab.nodes),
+                ...tab.audio.flatMap((a) => [a.title, a.profile]),
+              ].filter(Boolean);
+              for (const fragment of expected) {
+                expect(actual, `${entry.id}/${widget.id}/${tab.id}`).toContain(
+                  fragment!.replace(/\s/g, ""),
+                );
+                textFragments++;
+              }
+              tabs++;
             }
-            tabs++;
           }
         }
-      }
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth > innerWidth + 2,
-      );
-      expect(overflow, "页面整体横向溢出 " + entry.id).toBe(false);
-      entries++;
-      if (entries % 50 === 0)
-        console.log(
-          `${browserName}: ${entries} entries / ${tabs} tabs checked`,
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth > innerWidth + 2,
         );
-    }
-  expect(errors).toEqual([]);
-  expect(missing).toEqual([]);
-  await mkdir("reports", { recursive: true });
-  await writeFile(
-    `reports/coverage-${browserName}.json`,
-    JSON.stringify(
-      {
-        snapshotId: catalog.snapshotId,
-        entries,
-        tabs,
-        textFragments,
-        errors,
-        missing,
-      },
-      null,
-      2,
-    ),
-  );
+        expect(overflow, "页面整体横向溢出 " + entry.id).toBe(false);
+        entries++;
+        if (entries % 50 === 0)
+          console.log(
+            `${browserName} batch ${batchIndex + 1}: ${entries} entries / ${tabs} tabs checked`,
+          );
+      }
+      expect(errors).toEqual([]);
+      expect(missing).toEqual([]);
+      await info.attach(coverageAttachment, {
+        body: JSON.stringify(
+          {
+            batchIndex,
+            batchCount: coverageBatches.length,
+            snapshotId: catalog.snapshotId,
+            entries,
+            tabs,
+            textFragments,
+            errors,
+            missing,
+          },
+          null,
+          2,
+        ),
+        contentType: "application/json",
+      });
+    });
 });
 test("真实注释可用键盘折叠，图标从本地加载，移动端无溢出", async ({ page }) => {
   const fixture = JSON.parse(
