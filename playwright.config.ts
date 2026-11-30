@@ -6,6 +6,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 2,
   reporter: [
+    ["./tests/e2e/coverage-reporter.ts"],
     ["list"],
     [
       "json",

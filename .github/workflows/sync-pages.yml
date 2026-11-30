@@ -59,7 +59,7 @@ jobs:
       - run: npm run build
       - run: npm run verify
       - run: npx playwright install --with-deps chromium firefox
-      - run: npm run test:e2e
+      - run: npm run test:e2e -- --workers=4
       - name: Save validated snapshot
         id: save-cache
         continue-on-error: true
