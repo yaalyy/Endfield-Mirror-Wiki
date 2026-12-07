@@ -1,8 +1,7 @@
 /// <reference lib="webworker" />
-import MiniSearch from "minisearch";
-import { indexOptions, queryOptions } from "../shared/search.ts";
-import type { SearchRecord } from "../shared/types.ts";
-let index: Promise<MiniSearch<SearchRecord>> | undefined;
+import { queryOptions } from "../shared/search.ts";
+import { loadSearchIndex } from "./search-index.ts";
+let index: Promise<ReturnType<typeof loadSearchIndex>> | undefined;
 self.onmessage = async (
   event: MessageEvent<{
     id: number;
@@ -20,7 +19,7 @@ self.onmessage = async (
       const data = await r.json();
       if (data.snapshotId !== snapshotId)
         throw Error("搜索数据已更新，请刷新页面。");
-      return MiniSearch.loadJS<SearchRecord>(data.index, indexOptions);
+      return loadSearchIndex(data.index);
     })();
     const engine = await index;
     const all = query.trim() ? engine.search(query, queryOptions) : [];
