@@ -136,6 +136,58 @@ export interface Conversion {
   records: SearchRecord[];
   structure: Record<string, number>;
 }
+function widgetTabIds(w: Source): string[] {
+  return Array.isArray(w.tabList) && w.tabList.length
+    ? w.tabList.map((t: Source) => t.tabId)
+    : Object.keys(w.tabDataMap || {});
+}
+function pruneDocumentMap(docRoot: Source, keep: Set<string>): Source {
+  if (
+    !docRoot ||
+    typeof docRoot !== "object" ||
+    !docRoot.documentMap ||
+    typeof docRoot.documentMap !== "object"
+  )
+    return docRoot;
+  return {
+    ...docRoot,
+    documentMap: Object.fromEntries(
+      Object.entries(docRoot.documentMap).filter(([id]) => keep.has(id)),
+    ),
+  };
+}
+/**
+ * Drops orphaned `documentMap` entries not referenced by `brief.description` or
+ * active widget tabs so stale CMS drafts cannot trigger unused media/video/icon lookups.
+ */
+function pruneUnreferencedDocuments(item: Source): Source {
+  const docRoot = item?.document;
+  if (
+    !docRoot ||
+    typeof docRoot !== "object" ||
+    !docRoot.documentMap ||
+    typeof docRoot.documentMap !== "object"
+  )
+    return item;
+  const referenced = new Set<string>();
+  const mark = (v: unknown) => {
+    if (typeof v === "string" && v) referenced.add(v);
+  };
+  mark(item.brief?.description);
+  for (const chapter of Array.isArray(docRoot.chapterGroup)
+    ? docRoot.chapterGroup
+    : [])
+    for (const ref of Array.isArray(chapter?.widgets) ? chapter.widgets : []) {
+      const w = docRoot.widgetCommonMap?.[ref?.id];
+      if (!w) continue;
+      for (const id of widgetTabIds(w)) {
+        const t = w.tabDataMap?.[id];
+        mark(t?.content);
+        mark(t?.intro?.description);
+      }
+    }
+  return { ...item, document: pruneDocumentMap(docRoot, referenced) };
+}
 export function convert(
   item: Source,
   entry: Category["items"][number],
@@ -528,9 +580,7 @@ export function convert(
           bump("widget:" + w.type);
           for (const tabRef of w.tabList || [])
             allowed(tabRef, ["tabId", "title", "icon"], p + "/tabList");
-          const ids = w.tabList?.length
-            ? w.tabList.map((t: Source) => t.tabId)
-            : Object.keys(w.tabDataMap || {});
+          const ids = widgetTabIds(w);
           if (Object.keys(w.tabDataMap || {}).some((x) => !ids.includes(x)))
             throw new StructureError(p, "未引用标签页");
           const tabs: Tab[] = ids.map((id: string) => {
@@ -616,8 +666,7 @@ export function convert(
     if (!seenWidgets.has(id))
       throw new StructureError(loc + "/widget/" + id, "未引用组件");
   for (const id of Object.keys(documents))
-    if (!seenDocuments.has(id))
-      throw new StructureError(loc + "/documentMap/" + id, "未引用文档");
+    if (!seenDocuments.has(id)) bump("document:unreferenced");
   return {
     detail: {
       schemaVersion: 1,
@@ -630,7 +679,10 @@ export function convert(
       illustration: document.extraInfo?.illustration || "",
       description,
       chapters,
-      original: cleanSource({ brief: item.brief, document: item.document }),
+      original: cleanSource({
+        brief: item.brief,
+        document: pruneDocumentMap(item.document, seenDocuments),
+      }),
     },
     records,
     structure,
@@ -700,25 +752,35 @@ export function rewrite<T>(value: T, paths: Map<string, string>): T {
     ) as T;
   return value;
 }
-export function videoIds(value: unknown): string[] {
+function collectIds(
+  value: unknown,
+  extract: (v: Source) => string | undefined,
+): string[] {
   const ids = new Set<string>();
-  function walk(v: any) {
+  function walk(v: unknown) {
     if (!v || typeof v !== "object") return;
-    if (v.kind === "externalVideo" && v.externalVideo?.kind === "skland")
-      ids.add(String(v.externalVideo.id));
+    const id = extract(v as Source);
+    if (id) ids.add(id);
     Object.values(v).forEach(walk);
   }
-  walk(value);
+  walk(
+    value && typeof value === "object" && "document" in value
+      ? pruneUnreferencedDocuments(value as Source)
+      : value,
+  );
   return [...ids];
 }
+export function videoIds(value: unknown): string[] {
+  return collectIds(value, (v) =>
+    v.kind === "externalVideo" && v.externalVideo?.kind === "skland"
+      ? String(v.externalVideo.id)
+      : undefined,
+  );
+}
 export function gameIconIds(value: unknown): string[] {
-  const ids = new Set<string>();
-  function walk(v: any) {
-    if (!v || typeof v !== "object") return;
-    if (v.kind === "gameIcon" && typeof v.gameIcon?.id === "string")
-      ids.add(v.gameIcon.id);
-    Object.values(v).forEach(walk);
-  }
-  walk(value);
-  return [...ids];
+  return collectIds(value, (v) =>
+    v.kind === "gameIcon" && typeof v.gameIcon?.id === "string"
+      ? v.gameIcon.id
+      : undefined,
+  );
 }
