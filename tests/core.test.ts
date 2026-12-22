@@ -9,9 +9,11 @@ import {
   compareCatalog,
   convert,
   collectUrls,
+  gameIconIds,
   idSet,
   textNodes,
   rewrite,
+  videoIds,
 } from "../scripts/content.ts";
 import { sniff, validCache, fetchMedia } from "../scripts/media.ts";
 import {
@@ -19,7 +21,11 @@ import {
   validateSnapshot,
   validateDist,
 } from "../scripts/validate.ts";
-import { activateSnapshot, recoverSnapshot } from "../scripts/sync.ts";
+import {
+  activateSnapshot,
+  processSnapshot,
+  recoverSnapshot,
+} from "../scripts/sync.ts";
 import { makeFixtures, fixturePng } from "../scripts/fixtures.ts";
 import { readJson, sha, exists } from "../scripts/io.ts";
 import { tokenize } from "../shared/tokenize.ts";
@@ -278,6 +284,131 @@ describe("内容完整性与搜索", () => {
     const j = structuredClone(sample);
     delete j.document.widgetCommonMap[j.document.chapterGroup[0].widgets[0].id];
     expect(() => convert(j, entry, "test")).toThrow("组件缺失");
+  });
+  it("忽略 documentMap 中残留的未引用文档，且不纳入正文、搜索与媒体/图标/视频提取", async () => {
+    const i = structuredClone(sample);
+    const [widgetId, oldWidget] = Object.entries<any>(
+      i.document.widgetCommonMap,
+    ).find(([, w]) => w.tabDataMap.default?.content)!;
+    const oldDocId = oldWidget.tabDataMap.default.content;
+    i.document.widgetCommonMap[widgetId] = {
+      type: "common",
+      tableList: [],
+      tabList: [{ tabId: "tab_active", title: "新标签", icon: "" }],
+      tabDataMap: {
+        tab_active: { intro: null, content: "activeDoc", audioList: [] },
+      },
+      dialogList: [],
+    };
+    i.document.documentMap.activeDoc = doc({
+      activeText: {
+        id: "activeText",
+        kind: "text",
+        text: {
+          kind: "body",
+          inlineElements: [{ kind: "text", text: { text: "有效标签正文" } }],
+        },
+      },
+    });
+    i.document.documentMap[oldDocId] = doc({
+      staleText: {
+        id: "staleText",
+        kind: "text",
+        text: {
+          kind: "body",
+          inlineElements: [
+            { kind: "text", text: { text: "旧残留占位正文" } },
+            {
+              kind: "gameIcon",
+              gameIcon: { id: "stale-icon", text: "旧图标" },
+            },
+          ],
+        },
+      },
+      staleImg: {
+        id: "staleImg",
+        kind: "image",
+        image: { url: "https://stale.invalid/unused.png" },
+      },
+      staleVideo: {
+        id: "staleVideo",
+        kind: "externalVideo",
+        externalVideo: { id: "999999", kind: "skland" },
+      },
+    });
+
+    const result = convert(i, entry, "test");
+    expect(result.structure["document:unreferenced"]).toBe(1);
+    expect(result.records.some((r) => r.body.includes("有效标签正文"))).toBe(
+      true,
+    );
+    expect(result.records.some((r) => r.body.includes("旧残留占位正文"))).toBe(
+      false,
+    );
+    expect(
+      result.detail.original.document.documentMap[oldDocId],
+    ).toBeUndefined();
+    expect(result.detail.original.document.documentMap.activeDoc).toBeDefined();
+    expect(
+      collectUrls(result.detail).has("https://stale.invalid/unused.png"),
+    ).toBe(false);
+    expect(videoIds(i)).not.toContain("999999");
+    expect(gameIconIds(i)).not.toContain("stale-icon");
+
+    const root = await mkdtemp(join(tmpdir(), "mirror-unref-doc-"));
+    try {
+      const items = new Map<string, Source>();
+      for (const c of categories)
+        for (const e of c.items)
+          items.set(
+            e.id,
+            e.id === entry.id
+              ? i
+              : (await readJson("tests/fixtures/" + e.id + ".json")).item,
+          );
+      const manifest = await processSnapshot(root, catalog, items, {
+        fixture: true,
+        oldRoot: root,
+        mediaLoader: async (url, hint) => {
+          expect(url).not.toBe("https://stale.invalid/unused.png");
+          if (hint !== "image") return { url, kind: hint as any, bytes: 0 };
+          const hash = sha(fixturePng);
+          const localPath = `media/${hash}.png`;
+          await mkdir(join(root, "media"), { recursive: true });
+          await writeFile(join(root, localPath), fixturePng);
+          return {
+            url,
+            kind: "image",
+            localPath,
+            sha256: hash,
+            bytes: fixturePng.length,
+          };
+        },
+      });
+      expect(manifest.structure["document:unreferenced"]).toBe(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it("未知引用字段与未引用组件或标签页仍阻止转换", () => {
+    const withNewField = structuredClone(sample);
+    withNewField.document.extraField = { docId: "abc" };
+    expect(() => convert(withNewField, entry, "test")).toThrow("未知非空内容");
+    const withUnusedWidget = structuredClone(sample);
+    withUnusedWidget.document.widgetCommonMap.unusedWidget = {
+      type: "common",
+      tabDataMap: {},
+    };
+    expect(() => convert(withUnusedWidget, entry, "test")).toThrow(
+      "未引用组件",
+    );
+    const withUnusedTab = structuredClone(sample);
+    const [wid, tabWidget] = Object.entries<any>(
+      withUnusedTab.document.widgetCommonMap,
+    ).find(([, w]) => w.tabDataMap.default?.content)!;
+    tabWidget.tabList = [{ tabId: "t1", title: "仅此" }];
+    tabWidget.tabDataMap.t1 = tabWidget.tabDataMap.default;
+    expect(() => convert(withUnusedTab, entry, "test")).toThrow("未引用标签页");
   });
   it("循环块、未知块与未知行内拒绝通过", () => {
     expect(() =>
