@@ -359,12 +359,20 @@ test("图片放大、键盘关闭、媒体失败与懒加载", async ({ page }) 
   await expect(page.locator("dialog[open]")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator("dialog[open]")).toHaveCount(0);
-  const button = page.locator(".audio-row>button").first();
+  const audioRow = page.locator(".audio-row").first();
+  const button = audioRow.getByRole("button", { name: /^播放 / });
+  // Firefox may scroll on native focus; settle focus before the pointer gesture.
+  await button.focus();
   await button.click();
-  await expect(page.locator(".audio-row .media-error").first()).toBeVisible();
   await expect(
-    page.locator(".audio-row .media-error a").first(),
-  ).toHaveAttribute("href", /wiki\.skland\.com/);
+    audioRow.locator("audio"),
+    "点击播放后应设置语音地址，确认播放处理已触发",
+  ).toHaveAttribute("src", /.+/);
+  await expect(audioRow.locator(".media-error")).toBeVisible();
+  await expect(audioRow.locator(".media-error a")).toHaveAttribute(
+    "href",
+    /wiki\.skland\.com/,
+  );
   await expect(page.locator(".video-card a").first()).toBeVisible();
 });
 test("全部本地静态图可解码且不依赖原图 CDN", async ({ page, browserName }) => {
